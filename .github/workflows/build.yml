@@ -1,4 +1,4 @@
-﻿name: Build Aseprite
+name: Build Aseprite
 on:
   workflow_dispatch:
 
@@ -23,34 +23,107 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           $headers = @{}
-          if ($env:GH_TOKEN) { $headers["Authorization"] = "token $env:GH_TOKEN" }
-          $resp = (Invoke-WebRequest -UseBasicParsing -Headers $headers -Uri https://api.github.com/repos/aseprite/aseprite/releases/latest -ErrorAction Stop).Content | ConvertFrom-Json
-          $asset = $resp.assets | Where-Object { $_.name -like "*Source.zip" } | Select-Object -First 1
-          if (-not $asset) {
-              $asset = $resp.assets | Select-Object -First 1
+          if ($env:GH_TOKEN) {
+            $headers["Authorization"] = "token $env:GH_TOKEN"
           }
-          echo "DOWNLOAD_URL=$($asset.browser_download_url)" >> $env:GITHUB_ENV
-          echo "ASE_VER=$($resp.tag_name)" >> $env:GITHUB_ENV
+
+          $resp = (Invoke-WebRequest `
+            -UseBasicParsing `
+            -Headers $headers `
+            -Uri "https://api.github.com/repos/aseprite/aseprite/releases/latest" `
+            -ErrorAction Stop
+          ).Content | ConvertFrom-Json
+
+          $asset = $resp.assets |
+            Where-Object { $_.name -like "*Source.zip" } |
+            Select-Object -First 1
+
+          if (-not $asset) {
+            $asset = $resp.assets | Select-Object -First 1
+          }
+
+          if (-not $asset) {
+            throw "No source asset was found in the latest Aseprite release."
+          }
+
+          "DOWNLOAD_URL=$($asset.browser_download_url)" >> $env:GITHUB_ENV
+          "ASE_VER=$($resp.tag_name)" >> $env:GITHUB_ENV
           echo "Detected Aseprite version: $($resp.tag_name)"
           echo "Source asset: $($asset.name)"
 
-      - name: Download & Extract Source
+      - name: Download and Extract Aseprite Source
         shell: powershell
         run: |
-          Invoke-WebRequest -Uri ${{ env.DOWNLOAD_URL }} -OutFile "aseprite_src.zip" -UseBasicParsing
-          Expand-Archive -Force "aseprite_src.zip" "temp_ext"
-          $rootFile = Get-ChildItem -Path "temp_ext" -Filter "CMakeLists.txt" -Recurse | Select-Object -First 1
-          mkdir aseprite -Force
-          Get-ChildItem -Path "$($rootFile.Directory.FullName)\*" | Move-Item -Destination "aseprite" -Force
-          Write-Host "Source extracted successfully"
+          Invoke-WebRequest `
+            -Uri "${{ env.DOWNLOAD_URL }}" `
+            -OutFile "aseprite_src.zip" `
+            -UseBasicParsing
 
-      - name: Download & Extract Skia
+          Expand-Archive -Force "aseprite_src.zip" "temp_ext"
+
+          $rootFile = Get-ChildItem `
+            -Path "temp_ext" `
+            -Filter "CMakeLists.txt" `
+            -Recurse |
+            Select-Object -First 1
+
+          if (-not $rootFile) {
+            throw "CMakeLists.txt was not found in the downloaded source archive."
+          }
+
+          New-Item -ItemType Directory -Force -Path "aseprite" | Out-Null
+          Get-ChildItem -Path "$($rootFile.Directory.FullName)\*" |
+            Move-Item -Destination "aseprite" -Force
+
+          echo "Source extracted successfully"
+
+      - name: Download Matching Skia Release
         shell: powershell
         run: |
-          Invoke-WebRequest -Uri "https://github.com/aseprite/skia/releases/download/m102-861e4743af/Skia-Windows-Release-x64.zip" -OutFile "skia.zip" -UseBasicParsing
-          mkdir skia -Force
+          $skiaUrlFile = Join-Path `
+            $env:GITHUB_WORKSPACE `
+            "aseprite\laf\misc\skia-url.sh"
+
+          if (-not (Test-Path $skiaUrlFile)) {
+            throw "The Aseprite Skia URL helper was not found: $skiaUrlFile"
+          }
+
+          $skiaUrl = (& bash $skiaUrlFile | Select-Object -Last 1).Trim()
+
+          if (-not $skiaUrl) {
+            throw "The Aseprite Skia URL helper returned an empty URL."
+          }
+
+          if (-not $skiaUrl.EndsWith(".zip")) {
+            throw "The resolved Skia URL does not point to a ZIP archive: $skiaUrl"
+          }
+
+          echo "Using Skia archive: $skiaUrl"
+          Invoke-WebRequest `
+            -Uri $skiaUrl `
+            -OutFile "skia.zip" `
+            -UseBasicParsing
+
+          New-Item -ItemType Directory -Force -Path "skia" | Out-Null
           Expand-Archive -Force "skia.zip" "skia"
-          Write-Host "Skia extracted successfully"
+
+          $skiaHeader = Join-Path `
+            $env:GITHUB_WORKSPACE `
+            "skia\include\core\SkSurface.h"
+
+          $skiaLibrary = Join-Path `
+            $env:GITHUB_WORKSPACE `
+            "skia\out\Release-x64\skia.lib"
+
+          if (-not (Test-Path $skiaHeader)) {
+            throw "Downloaded Skia is missing $skiaHeader"
+          }
+
+          if (-not (Test-Path $skiaLibrary)) {
+            throw "Downloaded Skia is missing $skiaLibrary"
+          }
+
+          echo "Skia extracted and validated successfully"
 
       - name: Initialize MSVC Environment
         uses: ilammy/msvc-dev-cmd@v1
@@ -61,8 +134,10 @@ jobs:
           $abs_src = Join-Path $env:GITHUB_WORKSPACE "aseprite"
           $abs_skia = Join-Path $env:GITHUB_WORKSPACE "skia"
           $abs_build = Join-Path $env:GITHUB_WORKSPACE "build"
-          mkdir $abs_build -Force
+
+          New-Item -ItemType Directory -Force -Path $abs_build | Out-Null
           Set-Location $abs_build
+
           cmake -G Ninja `
             -DCMAKE_BUILD_TYPE=RelWithDebInfo `
             -DLAF_BACKEND=skia `
@@ -72,27 +147,47 @@ jobs:
             -DENABLE_UPDATER=OFF `
             -DENABLE_TESTS=OFF `
             "$abs_src"
-          Write-Host "CMake configuration completed"
+
+          if ($LASTEXITCODE -ne 0) {
+            throw "CMake configuration failed."
+          }
+
+          echo "CMake configuration completed"
 
       - name: Compile with Ninja
+        shell: powershell
         run: |
-          cd build
+          Set-Location build
           $cpuCount = (Get-CimInstance Win32_ComputerSystem).NumberOfLogicalProcessors
-          $jobs = [math]::Min($cpuCount * 2, 8)
-          Write-Host "Using $jobs parallel compilation jobs"
+          $jobs = [Math]::Min($cpuCount * 2, 8)
+
+          echo "Using $jobs parallel compilation jobs"
           ninja -j $jobs
+
+          if ($LASTEXITCODE -ne 0) {
+            throw "Ninja compilation failed."
+          }
 
       - name: Collect Dependencies (DLLs)
         shell: powershell
         run: |
-          $binDir = "$env:GITHUB_WORKSPACE\build\bin"
+          $binDir = Join-Path $env:GITHUB_WORKSPACE "build\bin"
           $sslDir = "C:\Program Files\OpenSSL\bin"
+
           if (Test-Path "$sslDir\libcrypto-3-x64.dll") {
-              Copy-Item "$sslDir\libcrypto-3-x64.dll" -Destination $binDir -Force
-              Copy-Item "$sslDir\libssl-3-x64.dll" -Destination $binDir -Force
-              echo "[+] DLLs copied to $binDir"
+            Copy-Item `
+              "$sslDir\libcrypto-3-x64.dll" `
+              -Destination $binDir `
+              -Force
+
+            Copy-Item `
+              "$sslDir\libssl-3-x64.dll" `
+              -Destination $binDir `
+              -Force
+
+            echo "[+] DLLs copied to $binDir"
           } else {
-              echo "[!] OpenSSL DLLs not found - skipping"
+            echo "[!] OpenSSL DLLs not found - skipping"
           }
 
       - name: Package Installer (Inno Setup)
@@ -114,9 +209,14 @@ jobs:
           [Icons]
           Name: "{group}\Aseprite"; Filename: "{app}\aseprite.exe"
           "@
-          mkdir installer -Force
+
+          New-Item -ItemType Directory -Force -Path "installer" | Out-Null
           $iss | Out-File -FilePath "aseprite.iss" -Encoding utf8
           & "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" aseprite.iss
+
+          if ($LASTEXITCODE -ne 0) {
+            throw "Inno Setup packaging failed."
+          }
 
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
